@@ -2,3 +2,5 @@
 
 /* V5.4.1 Support additions only */
 .support-form{display:grid;gap:11px;max-width:690px;margin-top:18px}.support-form label{font-weight:700;font-size:13px}.support-form input,.support-form textarea,.support-form select,.panel select{padding:10px 12px;border:1px solid #d5ddd2;border-radius:10px;background:#fff;color:#273329;font:inherit}.support-form textarea{width:100%;resize:vertical}.support-form button{justify-self:start}.support-ticket{padding:15px 0;border-bottom:1px solid #e3e7db;font-size:14px}.panelhead-actions{display:flex;gap:10px;align-items:center;font-size:13px}.tablewrap td[title]{max-width:280px}.tablewrap td select{max-width:135px;min-width:120px}
+
+button.danger{background:#94362c;border-color:#94362c}button:disabled{opacity:.55;cursor:not-allowed}#securityMetrics .metric b{overflow-wrap:anywhere;font-size:clamp(18px,2vw,26px)}

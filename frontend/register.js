@@ -16,3 +16,5 @@ document.addEventListener('DOMContentLoaded',function(){
   }catch(err){show(err.message,'error');button.disabled=false;button.textContent='Create Account';}
  });
 });
+
+fetch('/api/billing/trial-offer',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>{if(d?.enabled){const e=document.getElementById('trialOffer');if(e)e.hidden=false;}}).catch(()=>{});
