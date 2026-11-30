@@ -2,7 +2,7 @@
 const {checkPassword}=require('./security');
 const TYPES=new Set(['access','correction','export','deletion','objection']);
 const EXPORTS=Object.freeze({
- account:'SELECT id,full_name,email,email_verified_at,created_at,updated_at FROM lm_auth_users WHERE id=$1',
+ account:'SELECT id,full_name,email,email_verified_at,created_at,updated_at,trial_started_at,trial_reminder_sent_at,trial_expired_sent_at FROM lm_auth_users WHERE id=$1',
  farms:'SELECT farm_id,name,location,operation,map_url,created_at,updated_at FROM lm_farms WHERE user_id=$1',
  animals:'SELECT farm_id,animal_id,data,version,created_at,updated_at FROM lm_v5_animals WHERE user_id=$1',
  photos:'SELECT animal_id,photo,version,updated_at FROM lm_v5_animal_photos WHERE user_id=$1',

@@ -153,3 +153,20 @@ CREATE TABLE IF NOT EXISTS lm_public_support_tickets (
  updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS lm_public_support_tickets_queue ON lm_public_support_tickets(status,created_at DESC);
+
+-- Fortress: additive migration. No account, farm or billing records are changed.
+CREATE TABLE IF NOT EXISTS lm_admin_totp_use (
+ user_id uuid PRIMARY KEY REFERENCES lm_auth_users(id) ON DELETE CASCADE,
+ last_step bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS lm_admin_elevations (
+ session_hash char(64) PRIMARY KEY REFERENCES lm_auth_sessions(token_hash) ON DELETE CASCADE,
+ elevation_hash char(64) NOT NULL,
+ expires_at timestamptz NOT NULL
+);
+
+-- Fortress V2: one trial per account, exact 168-hour duration. Existing accounts are not backfilled.
+ALTER TABLE lm_auth_users ADD COLUMN IF NOT EXISTS trial_started_at timestamptz;
+ALTER TABLE lm_auth_users ADD COLUMN IF NOT EXISTS trial_reminder_sent_at timestamptz;
+ALTER TABLE lm_auth_users ADD COLUMN IF NOT EXISTS trial_expired_sent_at timestamptz;
+CREATE INDEX IF NOT EXISTS lm_trial_started_idx ON lm_auth_users(trial_started_at) WHERE trial_started_at IS NOT NULL;

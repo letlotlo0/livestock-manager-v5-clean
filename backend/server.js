@@ -24,5 +24,6 @@ if (process.env.SERVE_FRONTEND === 'true') {
   app.use(express.static(root,{index:'index.html',dotfiles:'deny',extensions:['html']}));
 }
 if(!testMode&&process.env.ALERT_EMAILS!=='false'){require('./alerts').startScheduler({pool,sendMail:createSender(),origin:process.env.APP_ORIGIN.replace(/\/$/,'')});}
+if(!testMode&&process.env.BILLING_ENFORCED==='true'&&process.env.TRIAL_EMAILS!=='false'){require('./trial').startTrialScheduler({pool,sendMail:createSender(),origin:process.env.APP_ORIGIN.replace(/\/$/,'')});}
 const port=Number(process.env.PORT||10000);
 app.listen(port,'0.0.0.0',()=>console.log('Livestock Manager authentication API listening on '+port));

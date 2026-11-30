@@ -15,10 +15,18 @@ const {installAdmin}=require('./admin');
 const {installSupport}=require('./support');
 const {installPrivacy}=require('./privacy');
 const {installAiAssistant}=require('./ai-assistant');
+const F=require('./fortress');
 
 function createApp({pool,origin,sendMail,logger=console,env=process.env,fetchImpl=globalThis.fetch,validIps}) {
   if(!pool||!origin||!sendMail) throw new Error('Missing auth server dependencies.');
   const app=express();
+  const fortressMode=F.modeFor(env);
+  const monitor=F.makeMonitor({onAlert:async()=>{
+    logger.warn('Fortress: security activity threshold reached. Review server logs and admin security centre.');
+    const to=normalizeEmail(env.FORTRESS_ALERT_EMAIL);
+    if(validEmail(to))try{await sendMail({to,kind:'security',name:'Administrator',link:origin+'/admin.html'});}catch{logger.warn('Fortress alert email not accepted');}
+  }});
+  const loginAccountLimit=F.makeAccountGuard({max:15,windowMs:15*60*1000,key:F.emailKey});
   const https=origin.startsWith('https://');
   const cookieName=https?'__Host-lm_session':'lm_dev_session';
   const genericEmailMessage='If this email is eligible, a message will be sent. Please check your inbox and spam folder.';
@@ -28,11 +36,7 @@ function createApp({pool,origin,sendMail,logger=console,env=process.env,fetchImp
   const cookieOptions=`Path=/; HttpOnly; SameSite=Lax${https?'; Secure':''}`;
   const setCookie=(res,token)=>res.setHeader('Set-Cookie',`${cookieName}=${encodeURIComponent(token)}; ${cookieOptions}; Max-Age=${7*24*60*60}`);
   const clearCookie=(res)=>res.setHeader('Set-Cookie',`${cookieName}=; ${cookieOptions}; Max-Age=0`);
-  function cookie(req) {
-    const parts=(req.headers.cookie||'').split(';');
-    const item=parts.find(part=>part.trim().startsWith(cookieName+'='));
-    return item?decodeURIComponent(item.trim().slice(cookieName.length+1)):null;
-  }
+  function cookie(req) {return F.safeSessionCookie(req.headers.cookie,cookieName);}
   function fail(res,status,error){return res.status(status).json({error});}
   async function issueToken(user,purpose){
     const token=randomToken();
@@ -45,7 +49,25 @@ function createApp({pool,origin,sendMail,logger=console,env=process.env,fetchImp
   app.disable('x-powered-by');
   app.set('trust proxy',1);
   app.use(helmet({contentSecurityPolicy:false}));
+  app.use(F.originGate(env.FORTRESS_ORIGIN_SECRET,monitor));
+  // Enforce a strict policy only on the admin page; farmer pages contain legacy inline code.
+  app.use(/^\/admin(?:\.html)?\/?$/i,(req,res,next)=>{
+    res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+    res.setHeader('Cache-Control','no-store');res.setHeader('Referrer-Policy','no-referrer');next();
+  });
   app.use('/api',(req,res,next)=>{res.setHeader('Cache-Control','no-store');next();});
+  app.use('/api',F.requestMonitor(monitor));
+  app.use('/api',limit(600,60*1000));
+  app.use('/api',F.lockdown(fortressMode,monitor));
+  app.use('/api',(req,res,next)=>{
+    // PayFast's server-to-server notification has no Origin header; it is authenticated by signature instead.
+    if(req.method==='POST'&&req.path==='/billing/itn')return next();
+    if(!['GET','HEAD','OPTIONS'].includes(req.method)){
+      // No CORS opt-in. State-changing requests must come from this exact website origin.
+      if(req.headers.origin !== origin) {F.mark(res,monitor,'origin_rejected');return fail(res,403,'Request origin rejected.');}
+    }
+    next();
+  });
   app.use('/api/auth',express.json({limit:'16kb'}));
   app.use('/api/farm',express.json({limit:'7mb'}));
   app.use('/api/farms',express.json({limit:'16kb'}));
@@ -57,15 +79,6 @@ function createApp({pool,origin,sendMail,logger=console,env=process.env,fetchImp
   app.use('/api/support',express.json({limit:'8kb'}));
   app.use('/api/privacy',express.json({limit:'8kb'}));
   app.use('/api/billing/itn',express.urlencoded({extended:false,limit:'16kb'}));
-  app.use('/api',(req,res,next)=>{
-    // PayFast's server-to-server notification has no Origin header; it is authenticated by signature instead.
-    if(req.method==='POST'&&req.path==='/billing/itn')return next();
-    if(!['GET','HEAD','OPTIONS'].includes(req.method)){
-      // No CORS opt-in. State-changing requests must come from this exact website origin.
-      if(req.headers.origin !== origin) return fail(res,403,'Request origin rejected.');
-    }
-    next();
-  });
   // Express middleware wrapper: only proceed if authentication responded successfully.
   const requireAuth=(req,res,next)=>{
     Promise.resolve().then(async()=>{
@@ -88,6 +101,7 @@ function createApp({pool,origin,sendMail,logger=console,env=process.env,fetchImp
   // Pro-only pages: free accounts are redirected to the plans page (only applies when this service serves the frontend).
   app.get(billing.PAID_PAGE_RE,billing.pageGate(pool,billingCfg,sessionUserId));
   app.get('/api/health',asyncRoute(async(req,res)=>{await pool.query('SELECT 1');res.json({ok:true,service:'livestock-v5-preview',apiVersion:5,testMode:env.LM_V5_TEST_ONLY==='true'});}));
+  app.get('/api/billing/trial-offer',(req,res)=>res.json({enabled:billingCfg.trialEnrollment,days:7}));
   app.post('/api/auth/register',generalLimit,asyncRoute(async(req,res)=>{
     if(env.LM_V5_TEST_ONLY==='true')return fail(res,403,'V5 test environment uses its seeded test account.');
     const name=String(req.body?.name||req.body?.fullName||'').trim();
@@ -126,16 +140,17 @@ function createApp({pool,origin,sendMail,logger=console,env=process.env,fetchImp
         WHERE token_hash=$1 AND purpose='verify' AND used_at IS NULL AND expires_at>now()
         RETURNING user_id`,[digest(token)]);
       if(!updated.rowCount){await client.query('ROLLBACK');return fail(res,400,'This verification link is invalid or expired.');}
-      const verified=await client.query(`UPDATE lm_auth_users SET email_verified_at=coalesce(email_verified_at,now()),updated_at=now()
-        WHERE id=$1 RETURNING id,email,full_name`,[updated.rows[0].user_id]);
+      const verified=await client.query(`UPDATE lm_auth_users SET trial_started_at=CASE WHEN $2::boolean AND email_verified_at IS NULL AND trial_started_at IS NULL THEN now() ELSE trial_started_at END,
+        email_verified_at=coalesce(email_verified_at,now()),updated_at=now()
+        WHERE id=$1 RETURNING id,email,full_name,trial_started_at`,[updated.rows[0].user_id,billingCfg.trialEnrollment]);
       user=verified.rows[0];
       await client.query('COMMIT');
     }catch(e){await client.query('ROLLBACK').catch(()=>{});throw e;}
     finally{client.release();}
-    try{await sendMail({to:user.email,name:user.full_name,kind:'welcome',link:origin+'/login.html'});}catch(e){logger.warn('Welcome email failed:',e.message);}
+    try{await sendMail({to:user.email,name:user.full_name,kind:user.trial_started_at?'trial_welcome':'welcome',link:origin+'/login.html'});}catch(e){logger.warn('Welcome email failed:',e.message);}
     return res.json({message:'Email verified. You can now log in.'});
   }));
-  app.post('/api/auth/login',loginLimit,asyncRoute(async(req,res)=>{
+  app.post('/api/auth/login',loginLimit,loginAccountLimit,asyncRoute(async(req,res)=>{
     const email=normalizeEmail(req.body?.email),password=req.body?.password;
     if(!validEmail(email)||typeof password!=='string'||password.length>128)return fail(res,401,genericAuthError);
     const q=await pool.query('SELECT id,email,full_name,password_hash,email_verified_at,created_at FROM lm_auth_users WHERE email=$1',[email]);
@@ -314,11 +329,11 @@ function createApp({pool,origin,sendMail,logger=console,env=process.env,fetchImp
   installSupport(app,{pool,requireAuth,asyncRoute,limit,env});
   installPrivacy(app,{pool,requireAuth,asyncRoute,limit,sendMail,origin,logger});
   installAiAssistant(app,{pool,requireAuth,asyncRoute,limit,env,fetchImpl,logger});
-  installAdmin(app,{pool,requireAuth,asyncRoute,limit,env,origin,logger});
+  installAdmin(app,{pool,requireAuth,asyncRoute,limit,env,origin,logger,monitor,fortressMode});
   billing.install(app,{pool,requireAuth,asyncRoute,fail,limit,cfg:billingCfg,origin,logger,fetchImpl,sendMail,...(validIps?{validIps}:{})});
   app.use('/api',(req,res)=>fail(res,404,'API route not found.'));
   app.use((err,req,res,next)=>{
-    logger.error('Authentication API error:',err?.message||err);
+    logger.error('API error:',{type:typeof err?.type==='string'&&/^[a-z.]{1,40}$/.test(err.type)?err.type:'internal',code:typeof err?.code==='string'&&/^[A-Z0-9_]{1,20}$/.test(err.code)?err.code:'unknown'});
     if(res.headersSent)return next(err);
     if(err?.type==='entity.parse.failed')return fail(res,400,'Invalid JSON request.');
     if(err?.type==='entity.too.large')return fail(res,413,'Request is too large.');

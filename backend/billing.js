@@ -4,7 +4,7 @@
  * - Payment status changes ONLY after a verified PayFast ITN (signature + source IP
  *   + amount + PayFast server confirmation). The browser return page grants nothing.
  * - Billing is opt-in: with BILLING_ENFORCED!=='true' every account has full access.
- * - Free is permanent (no trial). A lapsed paid plan falls back to Free; data is never deleted.
+ * - Free is permanent. A verified new account may receive a separate seven-day Pro+ trial; data is never deleted.
  */
 const crypto = require('node:crypto');
 const dns = require('node:dns').promises;
@@ -58,6 +58,7 @@ function configFor(env = process.env) {
   const sandbox = env.PAYFAST_SANDBOX === 'true';
   return {
     enforced: env.BILLING_ENFORCED === 'true',
+    trialEnrollment: env.BILLING_ENFORCED === 'true' && env.TRIAL_ENABLED !== 'false' && env.LM_V5_TEST_ONLY !== 'true',
     sandbox,
     merchantId: env.PAYFAST_MERCHANT_ID || '',
     merchantKey: env.PAYFAST_MERCHANT_KEY || '',
@@ -74,7 +75,7 @@ function configFor(env = process.env) {
 const isConfigured = cfg => !!(cfg.merchantId && cfg.merchantKey && cfg.passphrase);
 
 /* What may this account do right now? Pure function, easy to test. */
-function entitlement(cfg, sub, now = new Date()) {
+function entitlement(cfg, sub, now = new Date(), trialStartedAt = null) {
   const shape = (plan, extra) => ({ plan: plan.id, planName: plan.name, animalLimit: plan.animalLimit, farmLimit: plan.farmLimit, features: plan.features, allPages: plan.allPages, ...extra });
   if (!cfg.enforced) return shape(cfg.plans.proplus, { state: 'unlimited' });
   const paidPlan = sub && cfg.plans[sub.plan] && cfg.plans[sub.plan].paid ? cfg.plans[sub.plan] : null;
@@ -85,12 +86,20 @@ function entitlement(cfg, sub, now = new Date()) {
       return shape(paidPlan, { state: 'paid', status: sub.status, periodEnd: new Date(end).toISOString(), cancelAtPeriodEnd: sub.status === 'cancelled' });
     }
   }
-  return shape(cfg.plans.free, { state: 'free', lapsed: !!paidPlan });
+  const start = trialStartedAt ? new Date(trialStartedAt).getTime() : NaN;
+  const end = start + 7 * DAY;
+  // A paid subscription takes precedence, including after it lapses: never restart a trial.
+  if (!sub && Number.isFinite(start) && start <= now.getTime() && now.getTime() < end) {
+    return shape(cfg.plans.proplus, { state: 'trial', trialEndsAt: new Date(end).toISOString(), trialSecondsRemaining: Math.ceil((end-now.getTime())/1000) });
+  }
+  return shape(cfg.plans.free, { state: 'free', lapsed: !!paidPlan, ...(Number.isFinite(start) && now.getTime() >= end ? { trialExpired: true, trialEndsAt: new Date(end).toISOString() } : {}) });
 }
 
 async function loadEntitlement(pool, cfg, userId) {
-  const q = await pool.query('SELECT plan,status,current_period_end FROM lm_billing_subscriptions WHERE user_id=$1', [userId]);
-  return entitlement(cfg, q.rows[0] || null);
+  const q = await pool.query(`SELECT s.plan,s.status,s.current_period_end,u.trial_started_at,now() AS server_now
+    FROM lm_auth_users u LEFT JOIN lm_billing_subscriptions s ON s.user_id=u.id WHERE u.id=$1`, [userId]);
+  const row = q.rows[0];
+  return entitlement(cfg, row?.plan ? row : null, row?.server_now ? new Date(row.server_now) : new Date(), row?.trial_started_at);
 }
 
 /* POST /api/v5/animals: refuse when the plan's animal limit is reached. */
