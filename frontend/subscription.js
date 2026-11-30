@@ -83,9 +83,23 @@
     var panel = add(root, "section", "lm-pricing-account");
     var intro = add(panel, "div");
     add(intro, "span", "lm-pricing-account-label", "Your current subscription");
-    add(intro, "div", "lm-pricing-account-title", e.planName || "Free");
+    add(intro, "div", "lm-pricing-account-title", e.state === "trial" ? "Pro+ free trial" : (e.planName || "Free"));
     var actualLimit = e.animalLimit === null ? "unlimited" : e.animalLimit;
     var msg = (Number(s.animalCount) || 0) + " animals recorded · Current server allowance: " + actualLimit + ".";
+    if (e.state === "trial") {
+      msg += " Trial ends " + new Date(e.trialEndsAt).toLocaleString("en-ZA", {dateStyle:"medium",timeStyle:"short"}) + ". No automatic charge. Free limits apply afterwards unless you subscribe.";
+      var seconds = Math.max(0, Number(e.trialSecondsRemaining) || 0);
+      var countdown = add(intro, "div", "lm-pricing-account-summary", "");
+      var loaded = performance.now();
+      function updateCountdown() {
+        if (!countdown.isConnected) return;
+        var left = Math.max(0, Math.ceil(seconds - (performance.now()-loaded)/1000));
+        countdown.textContent = Math.floor(left/86400) + "d " + Math.floor(left%86400/3600) + "h " + Math.floor(left%3600/60) + "m remaining";
+        if (left > 0) setTimeout(updateCountdown, Math.min(left*1000, 30000));
+        else refresh();
+      }
+      updateCountdown();
+    } else if (e.trialExpired && e.state === "free") msg += " Your trial ended. Stored records are retained.";
     if (e.state === "paid" && e.cancelAtPeriodEnd) msg += " Cancels at period end: " + date(e.periodEnd) + ".";
     else if (e.state === "paid" && e.status === "past_due") msg += " Payment overdue; check your billing details.";
     else if (e.state === "paid" && e.periodEnd) msg += " Next billing period: " + date(e.periodEnd) + ".";
@@ -105,15 +119,16 @@
   }
   function planButton(card, p, e, s, isCurrent) {
     if (!p.paid) {
-      add(card, "div", "lm-pricing-cta-note", isCurrent ? "Your current plan · No payment required" : "To return to Free, cancel your paid subscription below.");
+      add(card, "div", "lm-pricing-cta-note", isCurrent ? "Your current plan · No payment required" : e.state === "trial" ? "Automatically becomes Free when the trial ends unless you subscribe." : "To return to Free, cancel your paid subscription below.");
       return;
     }
-    var verb = ORDER[p.id] > ORDER[e.plan] ? "Upgrade to " : "Switch to ";
+    var verb = e.state === "trial" ? "Subscribe to " : ORDER[p.id] > ORDER[e.plan] ? "Upgrade to " : "Switch to ";
     var b = add(card, "button", "billing-btn", isCurrent ? "Your current plan" : verb + p.name);
     b.type = "button";
     b.disabled = isCurrent || !s.ready || !s.enforced;
     if (isCurrent) b.setAttribute("aria-label", p.name + " is your current plan");
     b.onclick = function () {
+      if (e.state === "trial" && !confirm("You are choosing a paid monthly subscription now. Your trial does not automatically charge you. Continue to PayFast?")) return;
       if (e.state === "paid" && !e.cancelAtPeriodEnd && !confirm("This starts a new " + p.name + " subscription and cancels your current " + e.planName + " subscription. Continue?")) return;
       b.disabled = true; b.textContent = "Taking you to PayFast…";
       post(p.id).catch(function (err) { render(s, err.message); });
@@ -158,11 +173,12 @@
     if (locked && PAGE_LABELS[locked] && !e.allPages) add(root, "div", "billing-status warn", PAGE_LABELS[locked] + " is restricted by your current server plan. Review your available plans below.");
     if (message) add(root, "div", "billing-status", message);
     renderStatus(s, e);
+    if (e.state === "trial") add(root, "div", "billing-status", "Enjoy your Pro+ trial. You do not need to choose a paid plan until you are ready.");
     var grid = add(root, "div", "billing-plans");
     (s.plans || []).forEach(function (p) {
       if (!PREVIEW[p.id]) return;
       var meta = PREVIEW[p.id];
-      var isCurrent = e.plan === p.id && !(e.state === "paid" && e.cancelAtPeriodEnd);
+      var isCurrent = e.state !== "trial" && e.plan === p.id && !(e.state === "paid" && e.cancelAtPeriodEnd);
       var card = add(grid, "article", "billing-plan" + (isCurrent ? " current" : "") + (p.id === "proplus" ? " popular" : ""));
       var top = add(card, "div", "lm-pricing-plan-top");
       add(top, "span", "lm-pricing-plan-type", meta.kicker);
